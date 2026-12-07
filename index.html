@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sakshi Aswale — Computer Science (AI &amp; ML) Portfolio</title>
+    <meta
+      name="description"
+      content="Portfolio of Sakshi Aswale, B.Tech Computer Science (AI & ML) undergraduate at Vishwakarma Institute of Technology, Pune (2027). Backend systems, REST APIs, applied AI/ML, security projects, and research publications."
+    />
+    <meta name="author" content="Sakshi Aswale" />
+    <meta name="theme-color" content="#050507" />
+    <link rel="canonical" href="https://sakshi-portfolio-eosin.vercel.app/" />
+
+    <!-- Open Graph -->
+    <meta property="og:site_name" content="Sakshi Aswale Portfolio" />
+    <meta property="og:title" content="Sakshi Aswale — Computer Science (AI & ML) Portfolio" />
+    <meta
+      property="og:description"
+      content="Computer Science (AI & ML) undergraduate at VIT Pune (CGPA 8.7/10). Explore backend systems, AI/ML and security projects, research publications, and Ask about Sakshi."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://sakshi-portfolio-eosin.vercel.app/" />
+    <meta
+      property="og:image"
+      content="https://sakshi-portfolio-eosin.vercel.app/projects/fintrack-overview.png"
+    />
+    <meta
+      property="og:image:alt"
+      content="Sakshi Aswale — Personal Finance Management Platform dashboard preview"
+    />
+    <meta property="og:image:width" content="1024" />
+    <meta property="og:image:height" content="576" />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Sakshi Aswale — Computer Science (AI & ML) Portfolio" />
+    <meta
+      name="twitter:description"
+      content="Computer Science (AI & ML) undergraduate at VIT Pune. Backend engineering, AI/ML, and security portfolio."
+    />
+    <meta
+      name="twitter:image"
+      content="https://sakshi-portfolio-eosin.vercel.app/projects/fintrack-overview.png"
+    />
+
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+
+    <!-- Person Structured Data (JSON-LD) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Person",
+        "name": "Sakshi Aswale",
+        "jobTitle": "Computer Science (AI & ML) Undergraduate",
+        "url": "https://sakshi-portfolio-eosin.vercel.app/",
+        "email": "mailto:sakshi.aswale05@gmail.com",
+        "address": {
+          "@type": "PostalAddress",
+          "addressLocality": "Pune",
+          "addressCountry": "IN"
+        },
+        "alumniOf": {
+          "@type": "CollegeOrUniversity",
+          "name": "Vishwakarma Institute of Technology, Pune"
+        },
+        "sameAs": [
+          "https://github.com/Sakshi0008",
+          "https://www.linkedin.com/in/sakshi-aswale-70a304288/"
+        ],
+        "knowsAbout": [
+          "Python",
+          "Java",
+          "C++",
+          "TypeScript",
+          "FastAPI",
+          "Node.js",
+          "Express.js",
+          "React.js",
+          "Next.js",
+          "MongoDB",
+          "PostgreSQL",
+          "MySQL",
+          "Machine Learning",
+          "Gemini AI"
+        ]
+      }
+    </script>
+
+    <!-- Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Prevent theme flash: dark mode by default unless user explicitly saved 'light' -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('portfolio-theme');
+          if (saved === 'light') {
+            document.documentElement.classList.remove('dark');
+          } else {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {
+          document.documentElement.classList.add('dark');
+        }
+      })();
+    </script>
+  </head>
+  <body class="bg-[#ECEFF4] text-[#090B10] antialiased selection:bg-sky-500/25 selection:text-[#090B10] dark:bg-[#050507] dark:text-[#F4F6FA] dark:selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
