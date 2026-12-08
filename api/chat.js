@@ -1,6 +1,7 @@
 import { portfolio } from '../src/data/portfolio.js';
 import { getFallbackFaqAnswer, sanitizePortfolioForAI } from '../src/utils/faq.js';
 
+const GEMINI_MODEL = 'gemini-3.8-flash';
 const MAX_INPUT_LENGTH = 400;
 const RATE_LIMIT_MAX = 12;
 const RATE_LIMIT_WINDOW_SEC = 60;
@@ -119,7 +120,7 @@ export default async function handler(req, res) {
     });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     return res.status(200).json({
       reply: getFallbackFaqAnswer(rawMessage),
@@ -136,7 +137,7 @@ export default async function handler(req, res) {
     const timeoutId = setTimeout(() => controller.abort(), 12000);
 
     const geminiResponse = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
         apiKey
       )}`,
       {
@@ -155,7 +156,10 @@ export default async function handler(req, res) {
           ],
           generationConfig: {
             temperature: 0.2,
-            maxOutputTokens: 350,
+            maxOutputTokens: 800,
+            thinkingConfig: {
+              thinkingLevel: 'LOW',
+            },
           },
         }),
       }
@@ -173,7 +177,8 @@ export default async function handler(req, res) {
 
     const data = await geminiResponse.json();
     const text = data?.candidates?.[0]?.content?.parts
-      ?.map((part) => part.text || '')
+      ?.filter((part) => !part.thought && typeof part.text === 'string')
+      .map((part) => part.text)
       .join('')
       .trim();
 
