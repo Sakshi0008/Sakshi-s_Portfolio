@@ -3,14 +3,25 @@ import { getFallbackFaqAnswer, sanitizePortfolioForAI } from '../src/utils/faq.j
 
 const PRIMARY_GEMINI_MODEL = 'gemini-3.8-flash';
 const BACKUP_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const TOTAL_GEMINI_BUDGET_MS = 14000;
+const BACKUP_RESERVE_MS = 5000;
+const MIN_REQUEST_TIMEOUT_MS = 1000;
 const MODEL_CHAIN = [
-  { name: PRIMARY_GEMINI_MODEL, maxAttempts: 3 },
-  { name: BACKUP_GEMINI_MODEL, maxAttempts: 2 },
+  {
+    name: PRIMARY_GEMINI_MODEL,
+    maxAttempts: 3,
+    timeoutMs: 4000,
+    reserveAfterMs: BACKUP_RESERVE_MS,
+  },
+  {
+    name: BACKUP_GEMINI_MODEL,
+    maxAttempts: 2,
+    timeoutMs: 5000,
+    reserveAfterMs: 0,
+  },
 ];
 const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
 const NON_RETRYABLE_STOP_CODES = new Set([400, 401, 403]);
-const TOTAL_GEMINI_BUDGET_MS = 12000;
-const REQUEST_TIMEOUT_MS = 4500;
 const BASE_BACKOFF_MS = 350;
 const MAX_BACKOFF_MS = 2000;
 const MAX_JITTER_MS = 180;
@@ -163,6 +174,7 @@ async function callGeminiModel({ model, apiKey, payload, timeoutMs }) {
       return {
         ok: false,
         transient: TRANSIENT_STATUS_CODES.has(status),
+        timedOut: false,
         stopAll: NON_RETRYABLE_STOP_CODES.has(status),
         retryAfterHeader: geminiResponse.headers?.get?.('retry-after') || null,
         reason: `Gemini API status ${status}`,
@@ -175,6 +187,7 @@ async function callGeminiModel({ model, apiKey, payload, timeoutMs }) {
       return {
         ok: false,
         transient: false,
+        timedOut: false,
         stopAll: false,
         reason: 'Empty Gemini response',
       };
@@ -182,11 +195,13 @@ async function callGeminiModel({ model, apiKey, payload, timeoutMs }) {
 
     return { ok: true, text, model };
   } catch (err) {
+    const isTimeout = err?.name === 'AbortError' || controller.signal.aborted;
     return {
       ok: false,
-      transient: true,
+      transient: !isTimeout,
+      timedOut: isTimeout,
       stopAll: false,
-      reason: err?.name === 'AbortError' ? 'Gemini request timeout' : 'Gemini request failed',
+      reason: isTimeout ? 'Gemini request timeout' : 'Gemini request failed',
     };
   } finally {
     clearTimeout(timeoutId);
@@ -216,25 +231,39 @@ async function generateWithRetryAndFallback({ apiKey, systemInstruction, rawMess
 
   let lastReason = 'Gemini request failed';
 
-  for (const { name: model, maxAttempts } of MODEL_CHAIN) {
+  for (const {
+    name: model,
+    maxAttempts,
+    timeoutMs: modelTimeoutMs,
+    reserveAfterMs,
+  } of MODEL_CHAIN) {
+    const modelDeadline = deadline - reserveAfterMs;
+
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 400) {
-        return { ok: false, reason: lastReason };
+      const remainingForModelMs = modelDeadline - Date.now();
+      if (remainingForModelMs < MIN_REQUEST_TIMEOUT_MS) {
+        break;
       }
 
-      const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, remainingMs);
-      const result = await callGeminiModel({ model, apiKey, payload, timeoutMs });
+      const attemptTimeoutMs = Math.min(modelTimeoutMs, remainingForModelMs);
+      const result = await callGeminiModel({
+        model,
+        apiKey,
+        payload,
+        timeoutMs: attemptTimeoutMs,
+      });
       if (result.ok) {
         return result;
       }
 
       lastReason = result.reason;
-      if (result.stopAll || !result.transient) {
-        if (result.stopAll) {
-          return { ok: false, reason: lastReason };
-        }
-        break; // Non-transient model failure (e.g., 404/empty): move directly to backup model
+      if (result.stopAll) {
+        return { ok: false, reason: lastReason };
+      }
+
+      // Immediately fall over to backup after a timeout or non-transient error.
+      if (result.timedOut || !result.transient) {
+        break;
       }
 
       const hasMoreAttempts = attempt + 1 < maxAttempts;
@@ -243,9 +272,9 @@ async function generateWithRetryAndFallback({ apiKey, systemInstruction, rawMess
       }
 
       const delayMs = computeRetryDelayMs(attempt, result.retryAfterHeader);
-      const timeLeftAfterWait = deadline - Date.now() - delayMs;
-      // If Retry-After or backoff leaves too little budget for another request, skip to next model
-      if (timeLeftAfterWait < 800) {
+      const remainingAfterWaitMs = modelDeadline - Date.now() - delayMs;
+      // If Retry-After or backoff encroaches on reserved backup budget, move to backup now.
+      if (remainingAfterWaitMs < MIN_REQUEST_TIMEOUT_MS) {
         break;
       }
 
