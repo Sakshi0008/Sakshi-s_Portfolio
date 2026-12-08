@@ -1,7 +1,19 @@
 import { portfolio } from '../src/data/portfolio.js';
 import { getFallbackFaqAnswer, sanitizePortfolioForAI } from '../src/utils/faq.js';
 
-const GEMINI_MODEL = 'gemini-3.8-flash';
+const PRIMARY_GEMINI_MODEL = 'gemini-3.8-flash';
+const BACKUP_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const MODEL_CHAIN = [
+  { name: PRIMARY_GEMINI_MODEL, maxAttempts: 3 },
+  { name: BACKUP_GEMINI_MODEL, maxAttempts: 2 },
+];
+const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const NON_RETRYABLE_STOP_CODES = new Set([400, 401, 403]);
+const TOTAL_GEMINI_BUDGET_MS = 12000;
+const REQUEST_TIMEOUT_MS = 4500;
+const BASE_BACKOFF_MS = 350;
+const MAX_BACKOFF_MS = 2000;
+const MAX_JITTER_MS = 180;
 const MAX_INPUT_LENGTH = 400;
 const RATE_LIMIT_MAX = 12;
 const RATE_LIMIT_WINDOW_SEC = 60;
@@ -86,6 +98,164 @@ function buildSystemInstruction(sanitizedPortfolio) {
   ].join('\n');
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryAfterMs(headerValue) {
+  if (!headerValue || typeof headerValue !== 'string') return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    return Math.max(0, parsedDateMs - Date.now());
+  }
+  return null;
+}
+
+function computeRetryDelayMs(retryIndex, retryAfterHeader) {
+  const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** retryIndex);
+  const jitter = Math.floor(Math.random() * MAX_JITTER_MS);
+  const backoffDelay = exp + jitter;
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+
+  if (retryAfterMs !== null) {
+    return Math.max(backoffDelay, retryAfterMs + jitter);
+  }
+  return backoffDelay;
+}
+
+function extractGeminiText(data) {
+  return (
+    data?.candidates?.[0]?.content?.parts
+      ?.filter((part) => !part.thought && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('')
+      .trim() || ''
+  );
+}
+
+async function callGeminiModel({ model, apiKey, payload, timeoutMs }) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const geminiResponse = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+        apiKey
+      )}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify(payload),
+      }
+    );
+
+    if (!geminiResponse.ok) {
+      const status = geminiResponse.status;
+      return {
+        ok: false,
+        transient: TRANSIENT_STATUS_CODES.has(status),
+        stopAll: NON_RETRYABLE_STOP_CODES.has(status),
+        retryAfterHeader: geminiResponse.headers?.get?.('retry-after') || null,
+        reason: `Gemini API status ${status}`,
+      };
+    }
+
+    const data = await geminiResponse.json();
+    const text = extractGeminiText(data);
+    if (!text) {
+      return {
+        ok: false,
+        transient: false,
+        stopAll: false,
+        reason: 'Empty Gemini response',
+      };
+    }
+
+    return { ok: true, text, model };
+  } catch (err) {
+    return {
+      ok: false,
+      transient: true,
+      stopAll: false,
+      reason: err?.name === 'AbortError' ? 'Gemini request timeout' : 'Gemini request failed',
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function generateWithRetryAndFallback({ apiKey, systemInstruction, rawMessage }) {
+  const deadline = Date.now() + TOTAL_GEMINI_BUDGET_MS;
+  const payload = {
+    systemInstruction: {
+      parts: [{ text: systemInstruction }],
+    },
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: rawMessage }],
+      },
+    ],
+    generationConfig: {
+      temperature: 0.2,
+      maxOutputTokens: 800,
+      thinkingConfig: {
+        thinkingLevel: 'LOW',
+      },
+    },
+  };
+
+  let lastReason = 'Gemini request failed';
+
+  for (const { name: model, maxAttempts } of MODEL_CHAIN) {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 400) {
+        return { ok: false, reason: lastReason };
+      }
+
+      const timeoutMs = Math.min(REQUEST_TIMEOUT_MS, remainingMs);
+      const result = await callGeminiModel({ model, apiKey, payload, timeoutMs });
+      if (result.ok) {
+        return result;
+      }
+
+      lastReason = result.reason;
+      if (result.stopAll || !result.transient) {
+        if (result.stopAll) {
+          return { ok: false, reason: lastReason };
+        }
+        break; // Non-transient model failure (e.g., 404/empty): move directly to backup model
+      }
+
+      const hasMoreAttempts = attempt + 1 < maxAttempts;
+      if (!hasMoreAttempts) {
+        break;
+      }
+
+      const delayMs = computeRetryDelayMs(attempt, result.retryAfterHeader);
+      const timeLeftAfterWait = deadline - Date.now() - delayMs;
+      // If Retry-After or backoff leaves too little budget for another request, skip to next model
+      if (timeLeftAfterWait < 800) {
+        break;
+      }
+
+      await sleep(delayMs);
+    }
+  }
+
+  return { ok: false, reason: lastReason };
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
@@ -132,74 +302,24 @@ export default async function handler(req, res) {
   const sanitizedPortfolio = sanitizePortfolioForAI(portfolio);
   const systemInstruction = buildSystemInstruction(sanitizedPortfolio);
 
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
+  const result = await generateWithRetryAndFallback({
+    apiKey,
+    systemInstruction,
+    rawMessage,
+  });
 
-    const geminiResponse = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
-        apiKey
-      )}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: systemInstruction }],
-          },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: rawMessage }],
-            },
-          ],
-          generationConfig: {
-            temperature: 0.2,
-            maxOutputTokens: 800,
-            thinkingConfig: {
-              thinkingLevel: 'LOW',
-            },
-          },
-        }),
-      }
-    );
-
-    clearTimeout(timeoutId);
-
-    if (!geminiResponse.ok) {
-      return res.status(200).json({
-        reply: getFallbackFaqAnswer(rawMessage),
-        mode: 'fallback',
-        reason: `Gemini API status ${geminiResponse.status}`,
-      });
-    }
-
-    const data = await geminiResponse.json();
-    const text = data?.candidates?.[0]?.content?.parts
-      ?.filter((part) => !part.thought && typeof part.text === 'string')
-      .map((part) => part.text)
-      .join('')
-      .trim();
-
-    if (!text) {
-      return res.status(200).json({
-        reply: getFallbackFaqAnswer(rawMessage),
-        mode: 'fallback',
-        reason: 'Empty Gemini response',
-      });
-    }
-
-    return res.status(200).json({
-      reply: text,
-      mode: 'gemini',
-      rateLimitMode: limit.mode,
-    });
-  } catch {
+  if (!result.ok) {
     return res.status(200).json({
       reply: getFallbackFaqAnswer(rawMessage),
       mode: 'fallback',
-      reason: 'Gemini request failed',
+      reason: result.reason,
     });
   }
+
+  return res.status(200).json({
+    reply: result.text,
+    mode: 'gemini',
+    model: result.model,
+    rateLimitMode: limit.mode,
+  });
 }
